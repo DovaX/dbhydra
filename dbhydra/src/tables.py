@@ -6,7 +6,6 @@ import time
 #xlsx imports
 import pathlib
 from dbhydra.src.abstract_table import AbstractTable, AbstractSelectable, AbstractJoinable
-import binascii
 
 MONGO_OPERATOR_DICT = {"=": "$eq", ">": "$gt", ">=": "$gte", " IN ": "$in", "<": "$lt", "<=": "$lte", "<>": "$ne"}
 
@@ -758,98 +757,60 @@ class MysqlTable(AbstractTable):
             print("Check the specification of table columns and their types")
 
     def insert(self, rows, batch=1, replace_apostrophes=True, try_mode=False, debug_mode=False, insert_id=False):
+        """Insert rows without modifying their values or interpolating them into SQL.
+
+        replace_apostrophes is retained for compatibility. PyMySQL quotes values
+        for both settings, so an apostrophe is never discarded.
+        """
         start_index = 0 if insert_id else 1
         assert len(self.columns) == len(self.types)
-        total_output=[]
-        for k in range(len(rows)):
-            if k % batch == 0:
-                query = "INSERT INTO `" + self.name + "` ("
-                for i in range(start_index, len(self.columns)):
-                    if i < len(rows[k]) + 1:
-                        # column name containing space/reserved keyword needs to be wrapped in `...`, otherwise causes syntax error
-                        column_name = '`' + self.columns[i] + '`'
-                        query += column_name + ","
-                if len(rows) < len(self.columns):
-                    print(len(self.columns) - len(rows), "columns were not specified")
-                if query[-1] == ',':
-                    query = query[:-1]
-                query = query + ") VALUES "
+        if batch < 1:
+            raise ValueError("batch must be positive")
 
-            query += "("
-            for j in range(len(rows[k])):
-                if rows[k][j] == "NULL" or rows[k][j] == "'NULL'" or rows[k][j] == None or rows[k][
-                    j] == "None":  # NaN hodnoty
-                    if "int" in self.types[j + start_index]:
+        def identifier(name):
+            # PyMySQL applies percent formatting to the whole statement, including identifiers.
+            return "`" + name.replace("`", "``").replace("%", "%%") + "`"
 
-                        if replace_apostrophes:
-                            rows[k][j] = str(rows[k][j]).replace("'", "")
-                        query += "NULL,"
-                    else:
-                        query += "NULL,"
-                elif "nvarchar" in self.types[j + start_index]:
-                    if replace_apostrophes:
-                        rows[k][j] = str(rows[k][j]).replace("'", "")
-                    query += "N'" + str(rows[k][j]) + "',"
-                elif "varchar" in self.types[j + start_index]:
-                    if replace_apostrophes:
-                        rows[k][j] = str(rows[k][j]).replace("'", "")
-                    query += "'" + str(rows[k][j]) + "',"
-                elif "char" in self.types[j + start_index]:
-                    if replace_apostrophes:
-                        rows[k][j] = str(rows[k][j]).replace("'", "")
-                    query += "'" + str(rows[k][j]) + "',"
-                elif self.types[j + start_index] == "int":
-                    query += str(rows[k][j]) + ","
-                elif "datetime" in self.types[j + start_index]:
-                    if replace_apostrophes:
-                        rows[k][j] = str(rows[k][j]).replace("'", "")
-                    query += "'" + str(rows[k][j]) + "',"
-                elif "date" in self.types[j + start_index]:
-                    query += "'" + str(rows[k][j]) + "',"
-                elif "json" in self.types[j + start_index]:
-                    query += f"'{rows[k][j]}', "
-                elif "text" in self.types[j + start_index]:
-                    # Covers text, mediumtext, longtext
-                    if replace_apostrophes:
-                        rows[k][j] = str(rows[k][j]).replace("'", "")
-                    query += "'" + str(rows[k][j]) + "',"
-                elif 'blob' in self.types[j + start_index]:
-                    # Convert to hex to allow insertion into SQL query
-                    hex_data = binascii.hexlify(rows[k][j]).decode('ascii')
-                    query += f"UNHEX('{hex_data}'),"
+        def parameter(value, column_type):
+            # insert_from_df represents missing values as the string "NULL".
+            if value is None or (isinstance(value, str) and value in ("NULL", "'NULL'", "None")):
+                return None
+            if "char" in column_type or "text" in column_type:
+                return str(value)
+            return value
 
-                else:
-                    query += str(rows[k][j]) + ","
-            if query[-1] == ",":
-                query = query[:-1]
+        total_output = []
+        for start in range(0, len(rows), batch):
+            group = rows[start:start + batch]
+            width = len(group[0])
+            if width + start_index > len(self.columns) or any(len(row) != width for row in group):
+                raise ValueError("Rows in a batch must match the insert columns")
+            columns = self.columns[start_index:start_index + width]
+            names = ", ".join(identifier(name) for name in columns)
+            placeholders = "(" + ", ".join(["%s"] * width) + ")"
+            values = ", ".join([placeholders] * len(group))
+            query = f"INSERT INTO {identifier(self.name)} ({names}) VALUES {values}"
+            params = tuple(
+                parameter(value, self.types[index])
+                for row in group
+                for index, value in enumerate(row, start_index)
+            )
 
-            query = query + "),"
-            if k % batch == batch - 1 or k == len(rows) - 1:
-                query = query[:-1]
-
-                if debug_mode:
-                    print(query)
-
+            if debug_mode:
+                print(query)
+            try:
+                total_output.append(self.db1.execute(query, params=params))
+            except Exception as e:
                 if not try_mode:
-                    output=self.db1.execute(query)
-                    total_output.append(output)
-                else:
-                    try:
-                        output=self.db1.execute(query)
-                        total_output.append(output)
-                    except Exception as e:
+                    raise
+                print("Query", query, "Could not be inserted:", e)
+                if debug_mode:
+                    with open("log.txt", "a") as file:
+                        file.write("Query " + str(query) + " could not be inserted:" + str(e) + "\n")
 
-                        print("Query", query, "Could not be inserted:", e)
-
-                        # Write to logs only in debug mode
-                        if debug_mode:
-                            with open("log.txt", "a") as file:
-                                file.write("Query " + str(query) + " could not be inserted:" + str(e) + "\n")
-
-            elif len(total_output)==1:
-                return(total_output[0])
-            else:
-                return(total_output)
+        if len(total_output)==1:
+            return(total_output[0])
+        return(total_output)
                 
 
     def add_foreign_key(self, foreign_key):
